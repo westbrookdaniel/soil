@@ -4,16 +4,20 @@ import { Suspense, ErrorBoundary } from "./components";
 
 const [id, setId] = signal(1);
 
+const userCache = {};
+const postCache = {};
+
 const [user] = signal(async () => {
-  const res = await fetch(`https://jsonplaceholder.typicode.com/users/1`);
-  await new Promise((r) => setTimeout(r, 500));
+  // if (userCache[id()])
+  const res = await fetch(`https://jsonplaceholder.typicode.com/users/${id()}`);
+  await new Promise((r) => setTimeout(r, 200));
   if (!res.ok) throw new Error("Failed user");
   return res.json() as Promise<{ name: string }>;
 });
 
 const [post] = signal(async () => {
   const res = await fetch(`https://jsonplaceholder.typicode.com/posts/${id()}`);
-  await new Promise((r) => setTimeout(r, 500));
+  await new Promise((r) => setTimeout(r, 200));
   if (!res.ok) throw new Error("Failed post " + id());
   return res.json() as Promise<{ id: number; title: string }>;
 });
@@ -55,19 +59,28 @@ function Controls() {
 }
 
 function App() {
-  return ErrorBoundary({
-    fallback: (err) => ({
-      tag: "div",
-      children: [`Oops: ${String(err?.message ?? err)}`],
-    }),
+  return {
+    tag: "div",
     children: [
       Controls,
-      Suspense({
-        fallback: { tag: "div", children: ["Loading..."] },
-        children: [UserCard, PostCard],
+      ErrorBoundary({
+        fallback: (err) => ({
+          tag: "div",
+          children: [`Oops: ${String(err?.message ?? err)}`],
+        }),
+        children: [
+          Suspense({
+            fallback: { tag: "div", children: ["Loading..."] },
+            children: [UserCard, PostCard],
+          }),
+        ],
       }),
     ],
-  });
+  };
 }
 
 render(App, document.getElementById("app")!);
+
+
+// TODO JSX
+// fix some bugs with comment reliaiblity and error boundary & suspense
