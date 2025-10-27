@@ -1,6 +1,5 @@
 import { render } from "./renderer";
 import { createSignal } from "./reactive";
-import { installDevOverlay } from "./dev/overlay";
 import { ErrorBoundary, Suspense } from "./components";
 
 // Simple delay helper
@@ -172,12 +171,3 @@ function App() {
 
 const root = document.getElementById("root")!;
 render(App, root);
-
-// Install overlay
-installDevOverlay({
-  showOutlines: false,
-  flashUpdates: false,
-  flashMs: 100,
-  markAnchors: false,
-  slowMoMs: 0,
-});
