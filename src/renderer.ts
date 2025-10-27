@@ -381,7 +381,7 @@ function renderNode(
   }
 
   // component function
-  if (typeof (spec as any) === "function") {
+  if (typeof spec === "function") {
     return renderNode((spec as ComponentFn)(), parent, before, suspense, error);
   }
 
