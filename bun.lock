@@ -2,7 +2,7 @@
   "lockfileVersion": 1,
   "workspaces": {
     "": {
-      "name": "soft",
+      "name": "soil",
       "devDependencies": {
         "typescript": "~5.9.3",
         "vite": "^7.1.12",
