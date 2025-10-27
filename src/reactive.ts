@@ -188,7 +188,6 @@ class Computed<T> implements Readable<T>, Subscriber {
             return v;
           },
           (e) => {
-            // if (cur !== this.ver) return; TODO this might be needed
             this.st = { s: "error", e };
             this.notify();
             throw e;
@@ -208,17 +207,18 @@ class Computed<T> implements Readable<T>, Subscriber {
 
 /* Public API */
 
-/* Overload 1: source signal - returns [getter, setter] */
-export function createSignal<T>(
+// NOTE order of these overloads matters!
+
+/* computed signal - returns [getter, recompute] */
+export function signal<T>(compute: () => Promise<T>): [() => T, () => void];
+export function signal<T>(compute: () => T): [() => T, () => void];
+
+/* source signal - returns [getter, setter] */
+export function signal<T>(
   initial: T | Promise<T>,
 ): [() => T, (v: T | Promise<T>) => void];
 
-/* Overload 2: computed signal - returns [getter, recompute] */
-export function createSignal<T>(
-  compute: () => T | Promise<T>,
-): [() => T, () => void];
-
-export function createSignal<T>(arg: any): any {
+export function signal<T>(arg: any): any {
   if (typeof arg === "function") {
     const comp = new Computed<T>(arg);
     const getter = () => comp.read();

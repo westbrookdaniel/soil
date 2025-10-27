@@ -1,8 +1,8 @@
-import { createSignal } from "./reactive";
+import { signal } from "./reactive";
 import { render } from "./renderer";
 
 function App() {
-  const [count, setCount] = createSignal(1);
+  const [count, setCount] = signal(1);
 
   return {
     tag: "button",
