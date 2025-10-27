@@ -55,11 +55,10 @@ export type ErrorBoundarySpec = {
   children: NodeSpec[];
 };
 
-// cleanup infra
+// --- cleanup infra ----------------------------------------------------
+
 type CleanupFn = () => void;
 const nodeCleanups = new WeakMap<Node, Set<CleanupFn>>();
-const updateHandlers = new WeakMap<Element | Comment, Set<() => void>>();
-const updateQueue = new Set<() => void>();
 let observerStarted = false;
 
 function ensureObserver() {
@@ -101,27 +100,7 @@ function onCleanupRegistrar(node: Node) {
   return (fn: CleanupFn) => addCleanup(node, fn);
 }
 
-function addUpdateTarget(target: Element | Comment, cb: () => void) {
-  let set = updateHandlers.get(target);
-  if (!set) {
-    set = new Set();
-    updateHandlers.set(target, set);
-  }
-  set.add(cb);
-}
-
-function emitUpdate(target: Element | Comment) {
-  const set = updateHandlers.get(target);
-  if (!set || set.size === 0) return;
-  for (const cb of set) updateQueue.add(cb);
-  queueMicrotask(() => {
-    for (const cb of updateQueue) cb();
-    updateQueue.clear();
-  });
-}
-
-// helpers
-type Ctx = { suspense?: SuspenseBoundary; error?: ErrorBoundary };
+// --- helpers ----------------------------------------------------------
 
 function isPromise(x: any): x is Promise<any> {
   return !!x && typeof x.then === "function";
@@ -155,9 +134,9 @@ function setAttr(el: Element, name: string, value: any) {
   else el.setAttribute(name, String(value));
 }
 
-// new safety helpers
+// --- safe insertion ---------------------------------------------------
+
 function anchorParent(start: Comment, end: Comment): Node | null {
-  // prefer end.parentNode since end is the insertion before marker
   const p = end.parentNode ?? start.parentNode;
   return p && start.parentNode === p ? p : null;
 }
@@ -167,7 +146,134 @@ function ensureBefore(p: Node, before: Node | null): Node | null {
   return before.parentNode === p ? before : null;
 }
 
-// list diff
+function safeInsertBefore(
+  parent: Node | null,
+  node: Node,
+  before: Node | null,
+) {
+  if (!parent) return;
+  try {
+    if (!before || before.parentNode !== parent) parent.appendChild(node);
+    else parent.insertBefore(node, before);
+  } catch (err) {
+    console.warn("[Renderer] safeInsertBefore fallback:", err);
+    try {
+      parent.appendChild(node);
+    } catch {}
+  }
+}
+
+// --- Suspense / Error boundaries --------------------------------------
+
+class SuspenseBoundary {
+  start: Comment;
+  end: Comment;
+  fallback: NodeSpec;
+  pending = new Set<Promise<any>>();
+  active = false;
+  private rerun: () => void;
+
+  constructor(
+    parent: Node,
+    before: Node | null,
+    fallback: NodeSpec,
+    rerun: () => void,
+  ) {
+    this.fallback = fallback;
+    this.start = document.createComment("suspense-start");
+    this.end = document.createComment("suspense-end");
+    const b = ensureBefore(parent, before);
+    safeInsertBefore(parent, this.start, b);
+    safeInsertBefore(parent, this.end, b);
+    this.rerun = rerun;
+
+    addCleanup(this.start, () => {
+      this.pending.clear();
+      clearBetween(this.start, this.end);
+      this.start.parentNode?.removeChild(this.start);
+      this.end.parentNode?.removeChild(this.end);
+    });
+  }
+
+  get parent(): Node | null {
+    return anchorParent(this.start, this.end);
+  }
+
+  capture(p: Promise<any>) {
+    if (!this.pending.has(p)) {
+      this.pending.add(p);
+      p.finally(() => {
+        this.pending.delete(p);
+        if (this.pending.size === 0) this.rerun();
+      });
+    }
+    if (!this.active) {
+      this.active = true;
+      queueMicrotask(() => {
+        const par = this.parent;
+        if (!par) return;
+        clearBetween(this.start, this.end);
+        renderNode(this.fallback, par, this.end, this, undefined);
+      });
+    }
+  }
+}
+
+class ErrorBoundary {
+  start: Comment;
+  end: Comment;
+  fallback: ErrorBoundarySpec["fallback"];
+  error: any = null;
+
+  constructor(
+    parent: Node,
+    before: Node | null,
+    fallback: ErrorBoundarySpec["fallback"],
+  ) {
+    this.fallback = fallback;
+    this.start = document.createComment("error-start");
+    this.end = document.createComment("error-end");
+    const b = ensureBefore(parent, before);
+    safeInsertBefore(parent, this.start, b);
+    safeInsertBefore(parent, this.end, b);
+
+    addCleanup(this.start, () => {
+      this.error = null;
+      clearBetween(this.start, this.end);
+      this.start.parentNode?.removeChild(this.start);
+      this.end.parentNode?.removeChild(this.end);
+    });
+  }
+
+  get parent(): Node | null {
+    return anchorParent(this.start, this.end);
+  }
+
+  capture(err: any) {
+    if (this.error === err) return;
+    const par = this.parent;
+    if (!par) return;
+    this.error = err;
+    clearBetween(this.start, this.end);
+    const node =
+      typeof this.fallback === "function" &&
+      (this.fallback as Function).length > 0
+        ? (this.fallback as any)(err)
+        : this.fallback;
+    renderNode(node, par, this.end, undefined, this);
+  }
+
+  reset() {
+    if (this.error == null) return;
+    clearBetween(this.start, this.end);
+    this.error = null;
+  }
+}
+
+// --- list reconciliation ----------------------------------------------
+
+type Ctx = { suspense?: SuspenseBoundary; error?: ErrorBoundary };
+
 function reconcileList(
   start: Comment,
   end: Comment,
@@ -176,7 +282,7 @@ function reconcileList(
   ctx: Ctx,
 ) {
   const p = anchorParent(start, end);
-  if (!p) return; // anchors detached, bail
+  if (!p) return;
 
   const existing: Map<any, Node> = new Map();
   let n = start.nextSibling;
@@ -192,7 +298,7 @@ function reconcileList(
     const key = keyFn(item, i);
     const node = existing.get(key);
     if (node) {
-      if (node.nextSibling !== marker) p.insertBefore(node, marker);
+      if (node.nextSibling !== marker) safeInsertBefore(p, node, marker);
       marker = node;
       existing.delete(key);
     } else {
@@ -222,116 +328,14 @@ function renderChildren(
   );
 }
 
-// boundaries
-class SuspenseBoundary {
-  start: Comment;
-  end: Comment;
-  fallback: NodeSpec;
-  pending = new Set<Promise<any>>();
-  active = false;
-  private _rerun: () => void;
+// --- main entry -------------------------------------------------------
 
-  constructor(
-    parent: Node,
-    before: Node | null,
-    fallback: NodeSpec,
-    rerun: () => void,
-  ) {
-    this.fallback = fallback;
-    this.start = document.createComment("suspense-start");
-    this.end = document.createComment("suspense-end");
-    const b = ensureBefore(parent, before);
-    parent.insertBefore(this.start, b);
-    parent.insertBefore(this.end, b);
-    this._rerun = rerun;
-
-    addCleanup(this.start, () => {
-      this.pending.clear();
-      clearBetween(this.start, this.end);
-      this.start.parentNode && this.start.parentNode.removeChild(this.start);
-      this.end.parentNode && this.end.parentNode.removeChild(this.end);
-    });
-  }
-
-  get parent(): Node | null {
-    return anchorParent(this.start, this.end);
-  }
-
-  capture(p: Promise<any>) {
-    if (!this.pending.has(p)) {
-      this.pending.add(p);
-      p.finally(() => {
-        this.pending.delete(p);
-        if (this.pending.size === 0) this._rerun();
-      });
-    }
-    if (!this.active) {
-      const par = this.parent;
-      if (!par) return;
-      this.active = true;
-      clearBetween(this.start, this.end);
-      renderNode(this.fallback, par, this.end, this, undefined);
-    }
-  }
-}
-
-class ErrorBoundary {
-  start: Comment;
-  end: Comment;
-  fallback: ErrorBoundarySpec["fallback"];
-  error: any = null;
-
-  constructor(
-    parent: Node,
-    before: Node | null,
-    fallback: ErrorBoundarySpec["fallback"],
-  ) {
-    this.fallback = fallback;
-    this.start = document.createComment("error-start");
-    this.end = document.createComment("error-end");
-    const b = ensureBefore(parent, before);
-    parent.insertBefore(this.start, b);
-    parent.insertBefore(this.end, b);
-
-    addCleanup(this.start, () => {
-      this.error = null;
-      clearBetween(this.start, this.end);
-      this.start.parentNode && this.start.parentNode.removeChild(this.start);
-      this.end.parentNode && this.end.parentNode.removeChild(this.end);
-    });
-  }
-
-  get parent(): Node | null {
-    return anchorParent(this.start, this.end);
-  }
-
-  capture(err: any) {
-    if (this.error === err) return;
-    const par = this.parent;
-    if (!par) return;
-    this.error = err;
-    clearBetween(this.start, this.end);
-    const node =
-      typeof this.fallback === "function" &&
-      (this.fallback as Function).length > 0
-        ? (this.fallback as any)(err)
-        : this.fallback;
-    renderNode(node, par, this.end, undefined, this);
-  }
-
-  reset() {
-    if (this.error == null) return;
-    clearBetween(this.start, this.end);
-    this.error = null;
-  }
-}
-
-// public entry
 export function render(spec: NodeSpec, parent: Node, before?: Node | null) {
   return renderNode(spec, parent, before ?? null, undefined, undefined);
 }
 
-// core
+// --- core render ------------------------------------------------------
+
 function renderNode(
   spec: NodeSpec,
   parent: Node,
@@ -341,17 +345,17 @@ function renderNode(
 ): Node | null {
   if (spec == null || spec === false) return null;
 
-  // dynamic function region
+  // dynamic region (function)
   if (typeof spec === "function") {
     const start = document.createComment("dyn-start");
     const end = document.createComment("dyn-end");
     const b = ensureBefore(parent, before);
-    parent.insertBefore(start, b);
-    parent.insertBefore(end, b);
+    safeInsertBefore(parent, start, b);
+    safeInsertBefore(parent, end, b);
 
     const eff = createEffect(() => {
       const par = anchorParent(start, end);
-      if (!par) return; // unmounted
+      if (!par) return;
       try {
         const val = (spec as any)();
         if (suspense) suspense.active = false;
@@ -385,24 +389,19 @@ function renderNode(
     addCleanup(start, () => {
       eff.cleanup();
       clearBetween(start, end);
-      start.parentNode && start.parentNode.removeChild(start);
-      end.parentNode && end.parentNode.removeChild(end);
+      start.parentNode?.removeChild(start);
+      end.parentNode?.removeChild(end);
     });
 
     return start;
   }
 
-  // primitives
+  // primitive
   if (typeof spec === "string" || typeof spec === "number") {
     const t = document.createTextNode(String(spec));
     const b = ensureBefore(parent, before);
-    parent.insertBefore(t, b);
+    safeInsertBefore(parent, t, b);
     return t;
-  }
-
-  // component fn - keep for completeness if you ever pass non-zero-arg fns
-  if (typeof spec === "function") {
-    return renderNode((spec as ComponentFn)(), parent, before, suspense, error);
   }
 
   // fragment
@@ -416,14 +415,10 @@ function renderNode(
     const start = document.createComment("frag-start");
     const end = document.createComment("frag-end");
     const b = ensureBefore(parent, before);
-    parent.insertBefore(start, b);
-    parent.insertBefore(end, b);
+    safeInsertBefore(parent, start, b);
+    safeInsertBefore(parent, end, b);
 
     spec.onMount?.({ start, end }, onCleanupRegistrar(start));
-    if (spec.onUpdate)
-      addUpdateTarget(start, () => spec.onUpdate!({ start, end }));
-    if (spec.onCleanup) addCleanup(start, spec.onCleanup);
-
     renderChildren(spec.children, anchorParent(start, end)!, end, {
       suspense,
       error,
@@ -431,8 +426,8 @@ function renderNode(
 
     addCleanup(start, () => {
       clearBetween(start, end);
-      start.parentNode && start.parentNode.removeChild(start);
-      end.parentNode && end.parentNode.removeChild(end);
+      start.parentNode?.removeChild(start);
+      end.parentNode?.removeChild(end);
     });
 
     return start;
@@ -442,24 +437,13 @@ function renderNode(
   if (!("tag" in spec) && "portal" in spec) {
     const target =
       typeof spec.portal === "string"
-        ? (document.querySelector(spec.portal) as Element | null)
+        ? document.querySelector(spec.portal)!
         : spec.portal;
-    if (!target)
-      throw new Error(`Portal target ${String(spec.portal)} not found`);
     const ph = document.createComment("portal");
     const b = ensureBefore(parent, before);
-    parent.insertBefore(ph, b);
-
-    spec.onMount?.(ph, onCleanupRegistrar(ph));
-    if (spec.onUpdate) addUpdateTarget(ph, () => spec.onUpdate!(ph));
-    if (spec.onCleanup) addCleanup(ph, spec.onCleanup);
-
+    safeInsertBefore(parent, ph, b);
     renderChildren(spec.children, target, null, { suspense, error });
-
-    addCleanup(ph, () => {
-      ph.parentNode && ph.parentNode.removeChild(ph);
-    });
-
+    addCleanup(ph, () => ph.parentNode?.removeChild(ph));
     return ph;
   }
 
@@ -486,12 +470,7 @@ function renderNode(
       }
     });
     trigger = () => eff.run();
-
-    addCleanup(boundary.start, () => {
-      eff.cleanup();
-      // boundary nodes removed by SuspenseBoundary cleanup
-    });
-
+    addCleanup(boundary.start, () => eff.cleanup());
     return boundary.start;
   }
 
@@ -508,11 +487,7 @@ function renderNode(
     } catch (e) {
       boundary.capture(e);
     }
-
-    addCleanup(boundary.start, () => {
-      // nodes removed by boundary cleanup
-    });
-
+    addCleanup(boundary.start, () => {});
     return boundary.start;
   }
 
@@ -525,7 +500,6 @@ function renderNode(
       if (el.isConnected) spec.onMount!(el, onCleanupRegistrar(el));
     });
   if (spec.onCleanup) addCleanup(el, spec.onCleanup);
-  if (spec.onUpdate) addUpdateTarget(el, () => spec.onUpdate!(el));
 
   for (const [key, val] of Object.entries(spec)) {
     if (
@@ -550,7 +524,6 @@ function renderNode(
               const v = (sv as any)();
               if (v == null || v === false) el.style.removeProperty(sk);
               else el.style.setProperty(sk, String(v));
-              spec.onUpdate && emitUpdate(el);
             } catch (e: any) {
               if (isPromise(e) && suspense) suspense.capture(e);
               else if (!isPromise(e) && error) error.capture(e);
@@ -569,7 +542,6 @@ function renderNode(
         try {
           const v = (val as any)();
           setAttr(el, key, v);
-          spec.onUpdate && emitUpdate(el);
         } catch (e: any) {
           if (isPromise(e) && suspense) suspense.capture(e);
           else if (!isPromise(e) && error) error.capture(e);
@@ -584,10 +556,8 @@ function renderNode(
   renderChildren(children, el, null, { suspense, error });
 
   const b = ensureBefore(parent, before);
-  parent.insertBefore(el, b);
-  addCleanup(el, () => {
-    el.parentNode && el.parentNode.removeChild(el);
-  });
+  safeInsertBefore(parent, el, b);
+  addCleanup(el, () => el.parentNode?.removeChild(el));
 
   return el;
 }
